@@ -6,6 +6,7 @@
 import http from "node:http";
 import fs from "node:fs/promises";
 import path from "node:path";
+import zlib from "node:zlib";
 import { exec } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -203,6 +204,9 @@ async function handleApi(req, res, url) {
   return send(res, 404, { error: "Not found" });
 }
 
+const CACHEABLE_EXT = new Set([".glb", ".mp3", ".m4a", ".ogg", ".wav", ".aac", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg"]);
+const COMPRESS_EXT = new Set([".html", ".js", ".css", ".json", ".glb", ".svg"]);
+
 // ---------- static files ----------
 async function serveStatic(req, res, url) {
   let rel = decodeURIComponent(url.pathname);
@@ -214,7 +218,9 @@ async function serveStatic(req, res, url) {
   try {
     const stat = await fs.stat(full);
     if (!stat.isFile()) throw new Error("not a file");
-    const type = MIME[path.extname(full).toLowerCase()] || "application/octet-stream";
+    const ext = path.extname(full).toLowerCase();
+    const type = MIME[ext] || "application/octet-stream";
+    const cacheControl = CACHEABLE_EXT.has(ext) ? "public, max-age=86400" : "no-store";
     const range = req.headers.range && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
     if (range) {
       // cho phép tua nhạc
@@ -229,12 +235,27 @@ async function serveStatic(req, res, url) {
         "Content-Range": `bytes ${start}-${end}/${stat.size}`,
         "Accept-Ranges": "bytes",
         "Content-Length": buf.length,
-        "Cache-Control": "no-store",
+        "Cache-Control": cacheControl,
       });
       return res.end(buf);
     }
-    res.writeHead(200, { "Content-Type": type, "Content-Length": stat.size, "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
-    res.end(await fs.readFile(full));
+    const raw = await fs.readFile(full);
+    const acceptGzip = /\bgzip\b/i.test(req.headers["accept-encoding"] || "");
+    if (acceptGzip && COMPRESS_EXT.has(ext) && raw.length > 1024) {
+      const gz = await new Promise((resolve, reject) =>
+        zlib.gzip(raw, { level: 6 }, (err, out) => (err ? reject(err) : resolve(out)))
+      );
+      res.writeHead(200, {
+        "Content-Type": type,
+        "Content-Encoding": "gzip",
+        "Content-Length": gz.length,
+        "Vary": "Accept-Encoding",
+        "Cache-Control": cacheControl,
+      });
+      return res.end(gz);
+    }
+    res.writeHead(200, { "Content-Type": type, "Content-Length": raw.length, "Accept-Ranges": "bytes", "Cache-Control": cacheControl });
+    res.end(raw);
   } catch {
     send(res, 404, "Not found", "text/plain");
   }
